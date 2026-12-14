@@ -592,11 +592,15 @@ mod portable {
                                 [&mut r[..2 * n], &mut g[..2 * n], &mut b2[..2 * n]],
                             );
                         }
-                        let view = |t: &[[u16; 2 * TILE]; 3]| {
-                            [&t[0][..2 * n], &t[1][..2 * n], &t[2][..2 * n]]
-                        };
-                        luma_sums(view(&upper), &mut y_top[x..x + 2 * n]);
-                        luma_sums(view(&lower), &mut y_bottom[x..x + 2 * n]);
+                        let m = 2 * n;
+                        luma_sums(
+                            [&upper[0][..m], &upper[1][..m], &upper[2][..m]],
+                            &mut y_top[x..x + m],
+                        );
+                        luma_sums(
+                            [&lower[0][..m], &lower[1][..m], &lower[2][..m]],
+                            &mut y_bottom[x..x + m],
+                        );
                         for channel in 0..3 {
                             pair_sums(
                                 &upper[channel][..2 * n],

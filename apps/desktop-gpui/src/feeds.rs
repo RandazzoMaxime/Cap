@@ -1714,14 +1714,12 @@ pub(crate) fn camera_preview_image(
     {
         frame
     } else {
-        let filter = if width < source_width
-            && source_width % width == 0
-            && source_height % height == 0
-        {
-            ffmpeg::software::scaling::Flags::AREA
-        } else {
-            ffmpeg::software::scaling::Flags::BILINEAR
-        };
+        let filter =
+            if width < source_width && source_width % width == 0 && source_height % height == 0 {
+                ffmpeg::software::scaling::Flags::AREA
+            } else {
+                ffmpeg::software::scaling::Flags::BILINEAR
+            };
         let definition = scaler.as_ref().map(|context| context.input());
         let output = scaler.as_ref().map(|context| context.output());
         if definition.is_none_or(|input| {
@@ -2589,7 +2587,10 @@ mod tests {
             Some((960, 540))
         );
         assert_eq!(bubble_preview_dims((1920, 1080), (1200, 1200)), None);
-        assert_eq!(bubble_preview_dims((1280, 720), (230, 230)), Some((640, 360)));
+        assert_eq!(
+            bubble_preview_dims((1280, 720), (230, 230)),
+            Some((640, 360))
+        );
         assert_eq!(bubble_preview_dims((1281, 720), (230, 230)), None);
     }
 }

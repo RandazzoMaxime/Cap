@@ -530,12 +530,30 @@ mod portable {
     /// `scale` (1 or 2) times larger on each side. Every plane must cover its
     /// rectangle at its stride, and no two planes may overlap.
     pub(super) unsafe fn execute(job: &Job, scale: usize) {
+        // SSE2 has no 32-bit lane multiply; SSE4.1's `pmulld` is what makes this
+        // fast on x86-64 CPUs without AVX2 (Pentium Silver, Celeron, Atom).
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            return unsafe { execute_sse41(job, scale) };
+        }
+        unsafe { execute_baseline(job, scale) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn execute_sse41(job: &Job, scale: usize) {
+        unsafe { execute_baseline(job, scale) }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn execute_baseline(job: &Job, scale: usize) {
         match job.order {
             ChannelOrder::Bgr => unsafe { convert::<true>(job, scale) },
             ChannelOrder::Rgb => unsafe { convert::<false>(job, scale) },
         }
     }
 
+    #[inline(always)]
     unsafe fn convert<const BGR: bool>(job: &Job, scale: usize) {
         let (width, chroma_w) = (job.width, job.width / 2);
         for cy in 0..job.height / 2 {

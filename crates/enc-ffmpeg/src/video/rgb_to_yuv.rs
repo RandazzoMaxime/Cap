@@ -396,49 +396,40 @@ pub(crate) fn try_convert(src: &frame::Video, dst: &mut frame::Video) -> bool {
     true
 }
 
-// Plain Rust that LLVM vectorizes for the baseline ISA (NEON on aarch64, SSE2 on
-// x86-64 without AVX2): one independent 2×2 chroma block per iteration, with the
-// fixed-point arithmetic of `convert_range` and `convert_box2`, bit for bit.
+// Plain Rust that LLVM vectorizes for the baseline ISA (NEON on aarch64, SSE4.1 or
+// SSE2 on x86-64 without AVX2), with the fixed-point arithmetic of `convert_range`
+// and `convert_box2`, bit for bit. Each pass is one flat loop over one channel
+// layout: luma per pixel, 2×2 sums into per-channel `u16` tiles, chroma per sum.
 mod portable {
     use super::*;
 
-    trait ChromaSlot {
-        fn put(self, cb: u8, cr: u8);
-    }
-
-    impl ChromaSlot for (&mut u8, &mut u8) {
-        #[inline(always)]
-        fn put(self, cb: u8, cr: u8) {
-            *self.0 = cb;
-            *self.1 = cr;
-        }
-    }
-
-    impl ChromaSlot for &mut [u8; 2] {
-        #[inline(always)]
-        fn put(self, cb: u8, cr: u8) {
-            *self = [cb, cr];
-        }
-    }
+    const TILE: usize = 128;
 
     #[inline(always)]
-    fn rgb<const BGR: bool>(pixel: &[u8; 4]) -> (i32, i32, i32) {
-        let (r, g, b) = if BGR {
-            (pixel[2], pixel[1], pixel[0])
+    fn rgb<const BGR: bool>(pixel: &[u8; 4]) -> [u16; 3] {
+        if BGR {
+            [pixel[2], pixel[1], pixel[0]]
         } else {
-            (pixel[0], pixel[1], pixel[2])
-        };
-        (i32::from(r), i32::from(g), i32::from(b))
+            [pixel[0], pixel[1], pixel[2]]
+        }
+        .map(u16::from)
+    }
+
+    // The luma row sums to 219/255 of 1 << 16, so `y` never exceeds 219 and the
+    // reference's clamp to 16..=235 cannot bind.
+    #[inline(always)]
+    fn luma<const SHIFT: u32>(r: u16, g: u16, b: u16) -> u8 {
+        let y = (Y_R as u32 * u32::from(r)
+            + Y_G as u32 * u32::from(g)
+            + Y_B as u32 * u32::from(b)
+            + (1 << (SHIFT - 1)))
+            >> SHIFT;
+        (16 + y) as u8
     }
 
     #[inline(always)]
-    fn luma<const SHIFT: u32>(r: i32, g: i32, b: i32) -> u8 {
-        let y = (Y_R * r + Y_G * g + Y_B * b + (1 << (SHIFT - 1))) >> SHIFT;
-        (16 + y).clamp(16, 235) as u8
-    }
-
-    #[inline(always)]
-    fn chroma<const SHIFT: u32>(r: i32, g: i32, b: i32) -> (u8, u8) {
+    fn chroma<const SHIFT: u32>(r: u16, g: u16, b: u16) -> (u8, u8) {
+        let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
         let bias = 1 << (SHIFT - 1);
         let cb = (CB_R * r + CB_G * g + CB_B * b + bias) >> SHIFT;
         let cr = (CR_R * r + CR_G * g + CR_B * b + bias) >> SHIFT;
@@ -449,80 +440,63 @@ mod portable {
     }
 
     #[inline(always)]
-    fn same_rows<const BGR: bool, S: ChromaSlot>(
-        top: &[[u8; 4]],
-        bottom: &[[u8; 4]],
-        y_top: &mut [u8],
-        y_bottom: &mut [u8],
-        slots: impl Iterator<Item = S>,
-    ) {
-        for ((((top, bottom), y_top), y_bottom), slot) in top
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(bottom.as_chunks::<2>().0)
-            .zip(y_top.as_chunks_mut::<2>().0)
-            .zip(y_bottom.as_chunks_mut::<2>().0)
-            .zip(slots)
-        {
-            let (r0, g0, b0) = rgb::<BGR>(&top[0]);
-            let (r1, g1, b1) = rgb::<BGR>(&top[1]);
-            let (r2, g2, b2) = rgb::<BGR>(&bottom[0]);
-            let (r3, g3, b3) = rgb::<BGR>(&bottom[1]);
-            *y_top = [luma::<16>(r0, g0, b0), luma::<16>(r1, g1, b1)];
-            *y_bottom = [luma::<16>(r2, g2, b2), luma::<16>(r3, g3, b3)];
-            let (cb, cr) = chroma::<18>(r0 + r1 + r2 + r3, g0 + g1 + g2 + g3, b0 + b1 + b2 + b3);
-            slot.put(cb, cr);
+    fn luma_pixels<const BGR: bool>(src: &[[u8; 4]], dst: &mut [u8]) {
+        for (pixel, y) in src.iter().zip(dst) {
+            let [r, g, b] = rgb::<BGR>(pixel);
+            *y = luma::<16>(r, g, b);
         }
     }
 
     #[inline(always)]
-    fn box_rows<const BGR: bool, S: ChromaSlot>(
-        rows: [&[[u8; 4]]; 4],
-        y_top: &mut [u8],
-        y_bottom: &mut [u8],
-        slots: impl Iterator<Item = S>,
-    ) {
-        let [r0, r1, r2, r3] = rows.map(|row| row.as_chunks::<4>().0);
-        let quad = |a: &[[u8; 4]; 4], b: &[[u8; 4]; 4], col: usize| {
-            let (ra, ga, ba) = rgb::<BGR>(&a[col]);
-            let (rb, gb, bb) = rgb::<BGR>(&a[col + 1]);
-            let (rc, gc, bc) = rgb::<BGR>(&b[col]);
-            let (rd, gd, bd) = rgb::<BGR>(&b[col + 1]);
-            (ra + rb + rc + rd, ga + gb + gc + gd, ba + bb + bc + bd)
-        };
-        for (((((s0, s1), s2), s3), (y_top, y_bottom)), slot) in r0
+    fn quad_sums<const BGR: bool>(top: &[[u8; 4]], bottom: &[[u8; 4]], sums: [&mut [u16]; 3]) {
+        let [r, g, b] = sums;
+        for ((((top, bottom), r), g), b) in top
+            .as_chunks::<2>()
+            .0
             .iter()
-            .zip(r1)
-            .zip(r2)
-            .zip(r3)
-            .zip(
-                y_top
-                    .as_chunks_mut::<2>()
-                    .0
-                    .iter_mut()
-                    .zip(y_bottom.as_chunks_mut::<2>().0),
-            )
-            .zip(slots)
+            .zip(bottom.as_chunks::<2>().0)
+            .zip(r)
+            .zip(g)
+            .zip(b)
         {
-            let q00 = quad(s0, s1, 0);
-            let q01 = quad(s0, s1, 2);
-            let q10 = quad(s2, s3, 0);
-            let q11 = quad(s2, s3, 2);
-            *y_top = [
-                luma::<18>(q00.0, q00.1, q00.2),
-                luma::<18>(q01.0, q01.1, q01.2),
+            let [a, c, d, e] = [
+                rgb::<BGR>(&top[0]),
+                rgb::<BGR>(&top[1]),
+                rgb::<BGR>(&bottom[0]),
+                rgb::<BGR>(&bottom[1]),
             ];
-            *y_bottom = [
-                luma::<18>(q10.0, q10.1, q10.2),
-                luma::<18>(q11.0, q11.1, q11.2),
-            ];
-            let (cb, cr) = chroma::<20>(
-                q00.0 + q01.0 + q10.0 + q11.0,
-                q00.1 + q01.1 + q10.1 + q11.1,
-                q00.2 + q01.2 + q10.2 + q11.2,
-            );
-            slot.put(cb, cr);
+            *r = a[0] + c[0] + d[0] + e[0];
+            *g = a[1] + c[1] + d[1] + e[1];
+            *b = a[2] + c[2] + d[2] + e[2];
+        }
+    }
+
+    #[inline(always)]
+    fn pair_sums(top: &[u16], bottom: &[u16], dst: &mut [u16]) {
+        for ((top, bottom), dst) in top
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(bottom.as_chunks::<2>().0)
+            .zip(dst)
+        {
+            *dst = top[0] + top[1] + bottom[0] + bottom[1];
+        }
+    }
+
+    #[inline(always)]
+    fn luma_sums(sums: [&[u16]; 3], dst: &mut [u8]) {
+        let [r, g, b] = sums;
+        for (((r, g), b), y) in r.iter().zip(g).zip(b).zip(dst) {
+            *y = luma::<18>(*r, *g, *b);
+        }
+    }
+
+    #[inline(always)]
+    fn chroma_sums<const SHIFT: u32>(sums: [&[u16]; 3], cb: &mut [u8], cr: &mut [u8]) {
+        let [r, g, b] = sums;
+        for ((((r, g), b), cb), cr) in r.iter().zip(g).zip(b).zip(cb).zip(cr) {
+            (*cb, *cr) = chroma::<SHIFT>(*r, *g, *b);
         }
     }
 
@@ -570,27 +544,78 @@ mod portable {
                 let y_top = std::slice::from_raw_parts_mut(job.y.add(y * job.y_stride), width);
                 let y_bottom =
                     std::slice::from_raw_parts_mut(job.y.add((y + 1) * job.y_stride), width);
-                macro_rules! emit {
-                    ($slots:expr) => {
-                        if scale == 1 {
-                            same_rows::<BGR, _>(row(y), row(y + 1), y_top, y_bottom, $slots)
-                        } else {
-                            let s = y * 2;
-                            let rows = [row(s), row(s + 1), row(s + 2), row(s + 3)];
-                            box_rows::<BGR, _>(rows, y_top, y_bottom, $slots)
-                        }
-                    };
-                }
+                let rows = if scale == 1 {
+                    [row(y), row(y + 1), &[][..], &[][..]]
+                } else {
+                    [row(y * 2), row(y * 2 + 1), row(y * 2 + 2), row(y * 2 + 3)]
+                };
+                let (mut u, mut v, mut uv) = (None, None, None);
                 if job.nv12 {
-                    let uv = std::slice::from_raw_parts_mut(
+                    uv = Some(std::slice::from_raw_parts_mut(
                         job.uv.add(cy * job.uv_stride).cast::<[u8; 2]>(),
                         chroma_w,
-                    );
-                    emit!(uv.iter_mut());
+                    ));
                 } else {
-                    let u = std::slice::from_raw_parts_mut(job.u.add(cy * job.u_stride), chroma_w);
-                    let v = std::slice::from_raw_parts_mut(job.v.add(cy * job.v_stride), chroma_w);
-                    emit!(u.iter_mut().zip(v));
+                    u = Some(std::slice::from_raw_parts_mut(
+                        job.u.add(cy * job.u_stride),
+                        chroma_w,
+                    ));
+                    v = Some(std::slice::from_raw_parts_mut(
+                        job.v.add(cy * job.v_stride),
+                        chroma_w,
+                    ));
+                }
+                let mut c0 = 0;
+                while c0 < chroma_w {
+                    let n = TILE.min(chroma_w - c0);
+                    let x = c0 * 2;
+                    let mut cb = [0u8; TILE];
+                    let mut cr = [0u8; TILE];
+                    let mut sums = [[0u16; TILE]; 3];
+                    if scale == 1 {
+                        let (top, bottom) = (&rows[0][x..x + 2 * n], &rows[1][x..x + 2 * n]);
+                        luma_pixels::<BGR>(top, &mut y_top[x..x + 2 * n]);
+                        luma_pixels::<BGR>(bottom, &mut y_bottom[x..x + 2 * n]);
+                        let [r, g, b] = &mut sums;
+                        quad_sums::<BGR>(top, bottom, [&mut r[..n], &mut g[..n], &mut b[..n]]);
+                        let [r, g, b] = &sums;
+                        chroma_sums::<18>([&r[..n], &g[..n], &b[..n]], &mut cb[..n], &mut cr[..n]);
+                    } else {
+                        let s = x * 2;
+                        let mut upper = [[0u16; 2 * TILE]; 3];
+                        let mut lower = [[0u16; 2 * TILE]; 3];
+                        for (dst, (a, b)) in [(&mut upper, (0, 1)), (&mut lower, (2, 3))] {
+                            let [r, g, b2] = dst;
+                            quad_sums::<BGR>(
+                                &rows[a][s..s + 4 * n],
+                                &rows[b][s..s + 4 * n],
+                                [&mut r[..2 * n], &mut g[..2 * n], &mut b2[..2 * n]],
+                            );
+                        }
+                        let view = |t: &[[u16; 2 * TILE]; 3]| {
+                            [&t[0][..2 * n], &t[1][..2 * n], &t[2][..2 * n]]
+                        };
+                        luma_sums(view(&upper), &mut y_top[x..x + 2 * n]);
+                        luma_sums(view(&lower), &mut y_bottom[x..x + 2 * n]);
+                        for channel in 0..3 {
+                            pair_sums(
+                                &upper[channel][..2 * n],
+                                &lower[channel][..2 * n],
+                                &mut sums[channel][..n],
+                            );
+                        }
+                        let [r, g, b] = &sums;
+                        chroma_sums::<20>([&r[..n], &g[..n], &b[..n]], &mut cb[..n], &mut cr[..n]);
+                    }
+                    if let Some(uv) = uv.as_deref_mut() {
+                        for ((dst, cb), cr) in uv[c0..c0 + n].iter_mut().zip(&cb).zip(&cr) {
+                            *dst = [*cb, *cr];
+                        }
+                    } else if let (Some(u), Some(v)) = (u.as_deref_mut(), v.as_deref_mut()) {
+                        u[c0..c0 + n].copy_from_slice(&cb[..n]);
+                        v[c0..c0 + n].copy_from_slice(&cr[..n]);
+                    }
+                    c0 += n;
                 }
             }
         }

@@ -2434,6 +2434,64 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "visual dump"]
+    fn dump_visual() {
+        ffmpeg::init().unwrap();
+        let dir = std::env::var("VISUAL_DIR").unwrap();
+        let (w, h) = (3024u32, 1964u32);
+        let raw = std::fs::read(format!("{dir}/disp.bgra")).unwrap();
+        let mut src = frame::Video::new(Pixel::BGRA, w, h);
+        let stride = src.stride(0);
+        for row in 0..h as usize {
+            src.data_mut(0)[row * stride..row * stride + w as usize * 4]
+                .copy_from_slice(&raw[row * w as usize * 4..(row + 1) * w as usize * 4]);
+        }
+        let dump = |name: &str, f: &frame::Video| {
+            let (fw, fh) = (f.width() as usize, f.height() as usize);
+            let mut out = Vec::new();
+            for (plane, pw, ph) in [(0, fw, fh), (1, fw / 2, fh / 2), (2, fw / 2, fh / 2)] {
+                let s = f.stride(plane);
+                for row in 0..ph {
+                    out.extend_from_slice(&f.data(plane)[row * s..row * s + pw]);
+                }
+            }
+            std::fs::write(format!("{dir}/{name}_{fw}x{fh}.yuv"), out).unwrap();
+        };
+        for (dw, dh, flags, tag) in [
+            (w, h, ffmpeg::software::scaling::flag::Flags::FAST_BILINEAR, "same"),
+            (w / 2, h / 2, ffmpeg::software::scaling::flag::Flags::BICUBIC, "half"),
+        ] {
+            let mut sws = frame::Video::new(Pixel::YUV420P, dw, dh);
+            let mut scaler =
+                ffmpeg::software::scaling::Context::get(Pixel::BGRA, w, h, Pixel::YUV420P, dw, dh, flags)
+                    .unwrap();
+            super::super::colour::use_bt709_for_rgb_input(&mut scaler, Pixel::BGRA, Pixel::YUV420P)
+                .unwrap();
+            scaler.run(&src, &mut sws).unwrap();
+            dump(&format!("swscale_{tag}"), &sws);
+            let mut dst = frame::Video::new(Pixel::YUV420P, dw, dh);
+            let job = Job {
+                src: src.data(0).as_ptr(),
+                src_stride: stride,
+                width: dw as usize,
+                height: dh as usize,
+                order: ChannelOrder::Bgr,
+                y_stride: dst.stride(0),
+                u_stride: dst.stride(1),
+                v_stride: dst.stride(2),
+                y: dst.data_mut(0).as_mut_ptr(),
+                u: dst.data_mut(1).as_mut_ptr(),
+                v: dst.data_mut(2).as_mut_ptr(),
+                uv: std::ptr::null_mut(),
+                uv_stride: 0,
+                nv12: false,
+            };
+            unsafe { portable::execute(&job, (w / dw) as usize) };
+            dump(&format!("portable_{tag}"), &dst);
+        }
+    }
+
+    #[test]
     #[ignore = "release timing bench, run with --ignored --nocapture"]
     fn bench_portable_against_swscale() {
         ffmpeg::init().unwrap();

@@ -405,25 +405,19 @@ mod portable {
 
     const TILE: usize = 128;
 
+    // One 32-bit load per pixel: byte loads kept LLVM from vectorizing the reads.
     #[inline(always)]
-    fn rgb<const BGR: bool>(pixel: &[u8; 4]) -> [u16; 3] {
-        if BGR {
-            [pixel[2], pixel[1], pixel[0]]
-        } else {
-            [pixel[0], pixel[1], pixel[2]]
-        }
-        .map(u16::from)
+    fn rgb<const BGR: bool>(pixel: &[u8; 4]) -> [u32; 3] {
+        let word = u32::from_le_bytes(*pixel);
+        let [c0, c1, c2] = [word & 0xff, (word >> 8) & 0xff, (word >> 16) & 0xff];
+        if BGR { [c2, c1, c0] } else { [c0, c1, c2] }
     }
 
     // The luma row sums to 219/255 of 1 << 16, so `y` never exceeds 219 and the
     // reference's clamp to 16..=235 cannot bind.
     #[inline(always)]
-    fn luma<const SHIFT: u32>(r: u16, g: u16, b: u16) -> u8 {
-        let y = (Y_R as u32 * u32::from(r)
-            + Y_G as u32 * u32::from(g)
-            + Y_B as u32 * u32::from(b)
-            + (1 << (SHIFT - 1)))
-            >> SHIFT;
+    fn luma<const SHIFT: u32>(r: u32, g: u32, b: u32) -> u8 {
+        let y = (Y_R as u32 * r + Y_G as u32 * g + Y_B as u32 * b + (1 << (SHIFT - 1))) >> SHIFT;
         (16 + y) as u8
     }
 
@@ -465,9 +459,9 @@ mod portable {
                 rgb::<BGR>(&bottom[0]),
                 rgb::<BGR>(&bottom[1]),
             ];
-            *r = a[0] + c[0] + d[0] + e[0];
-            *g = a[1] + c[1] + d[1] + e[1];
-            *b = a[2] + c[2] + d[2] + e[2];
+            *r = (a[0] + c[0] + d[0] + e[0]) as u16;
+            *g = (a[1] + c[1] + d[1] + e[1]) as u16;
+            *b = (a[2] + c[2] + d[2] + e[2]) as u16;
         }
     }
 
@@ -488,7 +482,7 @@ mod portable {
     fn luma_sums(sums: [&[u16]; 3], dst: &mut [u8]) {
         let [r, g, b] = sums;
         for (((r, g), b), y) in r.iter().zip(g).zip(b).zip(dst) {
-            *y = luma::<18>(*r, *g, *b);
+            *y = luma::<18>(u32::from(*r), u32::from(*g), u32::from(*b));
         }
     }
 

@@ -2327,20 +2327,34 @@ pub async fn render_video_to_channel_nv12(
                         .iter()
                         .find(|v| v.index == next_segment.recording_clip);
                     let next_is_initial = last_successful_frame.is_none();
-
-                    Some(decode_segment_frames_with_retry(
-                        &next_render_segment.decoders,
-                        next_seg_time,
-                        needs_camera && next_render_segment.render_display,
-                        next_render_segment.render_display,
-                        next_clip_config.map(|v| v.offsets).unwrap_or_default(),
-                        next_frame_number,
-                        OfflineFetch::Export {
-                            initial: next_is_initial,
-                            end: next_segment.end,
-                        },
-                        fps,
-                    ))
+                    let decoders = next_render_segment.decoders.clone();
+                    let needs_next_camera = needs_camera && next_render_segment.render_display;
+                    let needs_next_display = next_render_segment.render_display;
+                    let offsets = next_clip_config.map(|v| v.offsets).unwrap_or_default();
+                    let fetch = OfflineFetch::Export {
+                        initial: next_is_initial,
+                        end: next_segment.end,
+                    };
+                    // Decoding inline with render_nv12 in one task ran the two back to
+                    // back; on its own task the next frame decodes while this one renders.
+                    let decode = tokio::spawn(async move {
+                        decode_segment_frames_with_retry(
+                            &decoders,
+                            next_seg_time,
+                            needs_next_camera,
+                            needs_next_display,
+                            offsets,
+                            next_frame_number,
+                            fetch,
+                            fps,
+                        )
+                        .await
+                    });
+                    Some(async move {
+                        decode.await.map_err(|error| {
+                            RenderingError::ImageLoadError(format!("decode task failed: {error}"))
+                        })?
+                    })
                 } else {
                     None
                 }
